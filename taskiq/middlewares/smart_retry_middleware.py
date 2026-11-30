@@ -44,7 +44,8 @@ class SmartRetryMiddleware(TaskiqMiddleware):
 
         :param default_retry_count: Default max retries if not specified.
         :param default_retry_label: Whether to retry tasks by default.
-        :param no_result_on_retry: Replace result with NoResultError on retry.
+        :param no_result_on_retry: Do not treat an attempt that is going
+            to be retried as the final result.
         :param default_delay: Delay in seconds before retrying.
         :param use_jitter: Add random jitter to retry delay.
         :param use_delay_exponent: Apply exponential backoff to delay.
@@ -206,8 +207,10 @@ class SmartRetryMiddleware(TaskiqMiddleware):
 
             await self.on_send(kicker, message, delay)
 
+            result.is_retry = True
+            result.is_final = not self.no_result_on_retry
             if self.no_result_on_retry:
-                result.error = NoResultError()
+                result.save_result = False
 
         else:
             _logger.warning(

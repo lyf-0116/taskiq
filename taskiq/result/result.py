@@ -29,6 +29,10 @@ class TaskiqResult(BaseModel, Generic[_ReturnType]):
 
     error: BaseException | None = None
 
+    save_result: bool = Field(default=True, exclude=True)
+    is_retry: bool = False
+    is_final: bool = True
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @field_serializer("error")

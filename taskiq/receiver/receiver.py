@@ -138,7 +138,7 @@ class Receiver:
         self.sem_prefetch = asyncio.Semaphore(delivery_capacity)
         self.is_process_pool = isinstance(executor, ProcessPoolExecutor)
 
-    async def callback(  # noqa: C901, PLR0912
+    async def callback(  # noqa: C901, PLR0912, PLR0915
         self,
         message: bytes | AckableMessage,
         raise_err: bool = False,
@@ -186,13 +186,26 @@ class Receiver:
             "Function for task %s is resolved. Executing...",
             taskiq_msg.task_name,
         )
+        executed_middlewares: list[TaskiqMiddleware] = []
+        pre_execute_error: Exception | None = None
+        pre_execute_start = time()
         for middleware in self.broker.middlewares:
             if middleware.__class__.pre_execute != TaskiqMiddleware.pre_execute:
-                taskiq_msg = await maybe_awaitable(
-                    middleware.pre_execute(
-                        taskiq_msg,
-                    ),
-                )
+                try:
+                    taskiq_msg = await maybe_awaitable(
+                        middleware.pre_execute(
+                            taskiq_msg,
+                        ),
+                    )
+                except Exception as exc:
+                    pre_execute_error = exc
+                    logger.exception(
+                        "Exception found while executing pre_execute of middleware %s.",
+                        middleware.__class__.__name__,
+                    )
+                    break
+                executed_middlewares.append(middleware)
+        pre_execute_time = time() - pre_execute_start
 
         ack_time = self._get_ack_time(taskiq_msg)
         logger.info(
@@ -204,22 +217,48 @@ class Receiver:
         if ack_time == AcknowledgeType.WHEN_RECEIVED and ack_controller.is_ackable:
             await ack_controller.ack()
 
-        result = await self.run_task(
-            target=task.original_func,
-            message=taskiq_msg,
-            ack_controller=ack_controller,
-        )
+        result: TaskiqResult[Any]
+        post_execute_middlewares: list[TaskiqMiddleware]
+        if pre_execute_error is None:
+            result = await self.run_task(
+                target=task.original_func,
+                message=taskiq_msg,
+                ack_controller=ack_controller,
+            )
+            post_execute_middlewares = list(self.broker.middlewares)
+        else:
+            result = TaskiqResult(
+                is_err=True,
+                log=None,
+                return_value=None,
+                execution_time=round(pre_execute_time, 2),
+                error=pre_execute_error,
+                labels=taskiq_msg.labels,
+                save_result=not isinstance(pre_execute_error, NoResultError),
+            )
+            for middleware in reversed(self.broker.middlewares):
+                if middleware.__class__.on_error != TaskiqMiddleware.on_error:
+                    await maybe_awaitable(
+                        middleware.on_error(
+                            taskiq_msg,
+                            result,
+                            pre_execute_error,
+                        ),
+                    )
+            post_execute_middlewares = executed_middlewares
 
         if ack_time == AcknowledgeType.WHEN_EXECUTED and ack_controller.is_ackable:
             await ack_controller.ack()
 
-        for middleware in reversed(self.broker.middlewares):
+        for middleware in reversed(post_execute_middlewares):
             if middleware.__class__.post_execute != TaskiqMiddleware.post_execute:
                 await maybe_awaitable(middleware.post_execute(taskiq_msg, result))
 
+        commit_ok = not result.save_result
         try:
-            if not isinstance(result.error, NoResultError):
+            if result.save_result or result.is_retry:
                 await self.broker.result_backend.set_result(taskiq_msg.task_id, result)
+                commit_ok = True
 
                 for middleware in reversed(self.broker.middlewares):
                     if middleware.__class__.post_save != TaskiqMiddleware.post_save:
@@ -230,7 +269,11 @@ class Receiver:
             if raise_err:
                 raise exc
 
-        if ack_time == AcknowledgeType.WHEN_SAVED and ack_controller.is_ackable:
+        if (
+            ack_time == AcknowledgeType.WHEN_SAVED
+            and ack_controller.is_ackable
+            and commit_ok
+        ):
             await ack_controller.ack()
 
     def _get_ack_time(self, message: TaskiqMessage) -> AcknowledgeType:
@@ -276,6 +319,7 @@ class Receiver:
         loop = asyncio.get_running_loop()
         returned = None
         found_exception: BaseException | None = None
+        save_result = True
         signature = None
         if message.task_name not in self.known_tasks:
             self._prepare_task(message.task_name, target)
@@ -366,6 +410,7 @@ class Receiver:
             returned = target_future
         except NoResultError as no_res_exc:
             found_exception = no_res_exc
+            save_result = False
             logger.warning(
                 "Task %s with id %s skipped setting result.",
                 message.task_name,
@@ -394,6 +439,7 @@ class Receiver:
             execution_time=round(execution_time, 2),
             error=found_exception,
             labels=message.labels,
+            save_result=save_result,
         )
         # If exception is found we execute middlewares.
         if found_exception is not None:

@@ -107,8 +107,10 @@ class SimpleRetryMiddleware(TaskiqMiddleware):
             )
             await kicker.kiq(*message.args, **message.kwargs)
 
+            result.is_retry = True
+            result.is_final = not self.no_result_on_retry
             if self.no_result_on_retry:
-                result.error = NoResultError()
+                result.save_result = False
 
         else:
             logger.warning(
