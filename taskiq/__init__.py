@@ -22,8 +22,11 @@ from taskiq.exceptions import (
     ResultIsReadyError,
     SecurityError,
     SendTaskError,
+    TaskiqAbandonedError,
     TaskiqError,
+    TaskiqExpiredError,
     TaskiqResultTimeoutError,
+    TaskiqTimeoutError,
 )
 from taskiq.funcs import gather
 from taskiq.message import BrokerMessage, TaskiqMessage
@@ -61,9 +64,11 @@ __all__ = [
     "SendTaskError",
     "SimpleRetryMiddleware",
     "SmartRetryMiddleware",
+    "TaskiqAbandonedError",
     "TaskiqDepends",
     "TaskiqError",
     "TaskiqEvents",
+    "TaskiqExpiredError",
     "TaskiqFormatter",
     "TaskiqMessage",
     "TaskiqMiddleware",
@@ -71,6 +76,7 @@ __all__ = [
     "TaskiqResultTimeoutError",
     "TaskiqScheduler",
     "TaskiqState",
+    "TaskiqTimeoutError",
     "ZeroMQBroker",
     "__version__",
     "async_shared_broker",

@@ -4,7 +4,11 @@ from logging import getLogger
 from typing import Any
 
 from taskiq.abc.middleware import TaskiqMiddleware
-from taskiq.exceptions import NoResultError
+from taskiq.exceptions import (
+    NoResultError,
+    TaskiqAbandonedError,
+    TaskiqExpiredError,
+)
 from taskiq.kicker import AsyncKicker
 from taskiq.message import TaskiqMessage
 from taskiq.result import TaskiqResult
@@ -68,10 +72,26 @@ class SimpleRetryMiddleware(TaskiqMiddleware):
         :param result: execution result.
         :param exception: found exception.
         """
+        if isinstance(exception, TaskiqAbandonedError):
+            logger.warning(
+                "Task '%s' was abandoned while still running. Not retrying.",
+                message.task_name,
+            )
+            result.is_retry = False
+            result.is_final = True
+            result.save_result = False
+            result.ack_result = False
+            return
+
+        is_expired = isinstance(exception, TaskiqExpiredError)
         types_of_exceptions = self._get_types_of_exceptions(message)
-        if types_of_exceptions is not None and not isinstance(
-            exception,
-            tuple(types_of_exceptions),
+        if (
+            not is_expired
+            and types_of_exceptions is not None
+            and not isinstance(
+                exception,
+                tuple(types_of_exceptions),
+            )
         ):
             return
 
@@ -95,9 +115,18 @@ class SimpleRetryMiddleware(TaskiqMiddleware):
             labels=message.labels,
         ).with_task_id(message.task_id)
 
-        # Getting number of previous retries.
-        retries = int(message.labels.get("_retries", 0)) + 1
-        kicker.with_labels(_retries=retries)
+        # Expiry before the target starts and runtime failures are counted
+        # separately. An abandoned task never reaches this path.
+        retry_label = "_expired_retries" if is_expired else "_retries"
+        retries = int(message.labels.get(retry_label, 0)) + 1
+        if is_expired:
+            kicker.with_labels(
+                _expired_retries=retries,
+                _timeout_retries=retries,
+                _timeouts=retries,
+            )
+        else:
+            kicker.with_labels(_retries=retries)
         max_retries = int(message.labels.get("max_retries", self.default_retry_count))
 
         if retries < max_retries:
@@ -107,6 +136,8 @@ class SimpleRetryMiddleware(TaskiqMiddleware):
             )
             await kicker.kiq(*message.args, **message.kwargs)
 
+            result.is_retry = True
+            result.is_final = not self.no_result_on_retry
             if self.no_result_on_retry:
                 result.error = NoResultError()
 

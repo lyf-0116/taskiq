@@ -246,7 +246,15 @@ await my_task.kicker().with_labels(timeout=0.3).kiq()
 
 ::: caution Cool alert
 
-We use [run_in_executor](https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.run_in_executor) method to run sync functions. Timeouts will raise a TimeoutError, but
-synchronous function may not stop from execution. This is a constraint of python.
+The timeout budget starts when the worker takes the message from the broker,
+so it includes queueing, dependency resolution, and `pre_execute` hooks.
+`queue_time` and `execution_time` are reported separately on the result.
+
+We use [run_in_executor](https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.run_in_executor) method to run sync functions. A timed-out
+synchronous function may keep running because Python cannot cancel a thread.
+Such a task is reported as abandoned (`is_abandoned`) instead of an error:
+its result is not saved and its message is not acknowledged as completed.
+Retry middlewares do not redeliver abandoned tasks, because doing so could
+duplicate their side effects.
 
 :::

@@ -7,7 +7,11 @@ from typing import Any
 
 from taskiq import ScheduleSource
 from taskiq.abc.middleware import TaskiqMiddleware
-from taskiq.exceptions import NoResultError
+from taskiq.exceptions import (
+    NoResultError,
+    TaskiqAbandonedError,
+    TaskiqExpiredError,
+)
 from taskiq.kicker import AsyncKicker
 from taskiq.message import TaskiqMessage
 from taskiq.result import TaskiqResult
@@ -165,10 +169,26 @@ class SmartRetryMiddleware(TaskiqMiddleware):
         :param result: Execution result.
         :param exception: Caught exception.
         """
+        if isinstance(exception, TaskiqAbandonedError):
+            _logger.warning(
+                "Task '%s' was abandoned while still running. Not retrying.",
+                message.task_name,
+            )
+            result.is_retry = False
+            result.is_final = True
+            result.save_result = False
+            result.ack_result = False
+            return
+
+        is_expired = isinstance(exception, TaskiqExpiredError)
         types_of_exceptions = self._get_types_of_exceptions(message)
-        if types_of_exceptions is not None and not isinstance(
-            exception,
-            tuple(types_of_exceptions),
+        if (
+            not is_expired
+            and types_of_exceptions is not None
+            and not isinstance(
+                exception,
+                tuple(types_of_exceptions),
+            )
         ):
             return
 
@@ -180,7 +200,8 @@ class SmartRetryMiddleware(TaskiqMiddleware):
         if not retry_on_error:
             return
 
-        retries = int(message.labels.get("_retries", 0)) + 1
+        retry_label = "_expired_retries" if is_expired else "_retries"
+        retries = int(message.labels.get(retry_label, 0)) + 1
         max_retries = int(message.labels.get("max_retries", self.default_retry_count))
 
         if retries < max_retries:
@@ -194,18 +215,24 @@ class SmartRetryMiddleware(TaskiqMiddleware):
                 delay,
             )
 
-            kicker: AsyncKicker[Any, Any] = (
-                AsyncKicker(
-                    task_name=message.task_name,
-                    broker=self.broker,
-                    labels=message.labels,
+            kicker: AsyncKicker[Any, Any] = AsyncKicker(
+                task_name=message.task_name,
+                broker=self.broker,
+                labels=message.labels,
+            ).with_task_id(message.task_id)
+            if is_expired:
+                kicker.with_labels(
+                    _expired_retries=retries,
+                    _timeout_retries=retries,
+                    _timeouts=retries,
                 )
-                .with_task_id(message.task_id)
-                .with_labels(_retries=retries)
-            )
+            else:
+                kicker.with_labels(_retries=retries)
 
             await self.on_send(kicker, message, delay)
 
+            result.is_retry = True
+            result.is_final = not self.no_result_on_retry
             if self.no_result_on_retry:
                 result.error = NoResultError()
 

@@ -16,6 +16,25 @@ class TaskiqResultTimeoutError(TaskiqError):
     timeout: float | None = None
 
 
+class TaskiqTimeoutError(TaskiqError, TimeoutError):
+    """Task execution exceeded the configured timeout."""
+
+    __template__ = "Task execution timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class TaskiqExpiredError(TaskiqTimeoutError):
+    """Task expired before its target function could be started."""
+
+    __template__ = "Task expired before execution, timeout={timeout}"
+
+
+class TaskiqAbandonedError(TaskiqTimeoutError):
+    """Worker stopped waiting for a task that may still be running."""
+
+    __template__ = "Task was abandoned while still running, timeout={timeout}"
+
+
 class BrokerError(TaskiqError):
     """Base class for all broker errors."""
 

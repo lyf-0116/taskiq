@@ -7,7 +7,7 @@ import random
 import sys
 from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import Executor, ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from logging import getLogger
 from time import time
@@ -20,7 +20,12 @@ from taskiq.abc.broker import AckableMessage, AsyncBroker
 from taskiq.abc.middleware import TaskiqMiddleware
 from taskiq.acks import AckController, AcknowledgeType, parse_acknowledge_type
 from taskiq.context import Context
-from taskiq.exceptions import NoResultError
+from taskiq.exceptions import (
+    NoResultError,
+    TaskiqAbandonedError,
+    TaskiqExpiredError,
+    TaskiqTimeoutError,
+)
 from taskiq.message import TaskiqMessage
 from taskiq.receiver.params_parser import parse_params
 from taskiq.result import TaskiqResult
@@ -43,6 +48,7 @@ class _PrefetchedMessage:
 
     data: bytes | AckableMessage
     owns_delivery_slot: bool
+    received_at: float = field(default_factory=time)
 
 
 @dataclass(slots=True)
@@ -142,6 +148,7 @@ class Receiver:
         self,
         message: bytes | AckableMessage,
         raise_err: bool = False,
+        received_at: float | None = None,
     ) -> None:
         """
         Receive new message and execute tasks.
@@ -154,7 +161,12 @@ class Receiver:
         :param message: received message.
         :param raise_err: raise an error if cannot save result in
             result_backend.
+        :param received_at: wall-clock timestamp when the message was taken
+            from the broker. Defaults to the callback entry time.
         """
+        execution_started_at = time()
+        if received_at is None:
+            received_at = execution_started_at
         ack_controller = AckController(
             message.ack if isinstance(message, AckableMessage) else None,
         )
@@ -186,13 +198,30 @@ class Receiver:
             "Function for task %s is resolved. Executing...",
             taskiq_msg.task_name,
         )
-        for middleware in self.broker.middlewares:
-            if middleware.__class__.pre_execute != TaskiqMiddleware.pre_execute:
-                taskiq_msg = await maybe_awaitable(
-                    middleware.pre_execute(
-                        taskiq_msg,
-                    ),
-                )
+        pre_execute_timeout_label = taskiq_msg.labels.get("timeout")
+        pre_execute_timeout = (
+            float(pre_execute_timeout_label)
+            if pre_execute_timeout_label is not None
+            else None
+        )
+        pre_execute_deadline = (
+            received_at + pre_execute_timeout
+            if pre_execute_timeout is not None
+            else None
+        )
+        try:
+            taskiq_msg = await self._await_before_deadline(
+                self._run_pre_execute(taskiq_msg),
+                pre_execute_deadline,
+                pre_execute_timeout,
+                after_start=False,
+            )
+        except TaskiqExpiredError:
+            logger.warning(
+                "Task %s with id %s expired during pre_execute.",
+                taskiq_msg.task_name,
+                taskiq_msg.task_id,
+            )
 
         ack_time = self._get_ack_time(taskiq_msg)
         logger.info(
@@ -208,17 +237,24 @@ class Receiver:
             target=task.original_func,
             message=taskiq_msg,
             ack_controller=ack_controller,
+            received_at=received_at,
+            execution_started_at=execution_started_at,
         )
 
-        if ack_time == AcknowledgeType.WHEN_EXECUTED and ack_controller.is_ackable:
+        if (
+            ack_time == AcknowledgeType.WHEN_EXECUTED
+            and ack_controller.is_ackable
+            and result.ack_result
+        ):
             await ack_controller.ack()
 
         for middleware in reversed(self.broker.middlewares):
             if middleware.__class__.post_execute != TaskiqMiddleware.post_execute:
                 await maybe_awaitable(middleware.post_execute(taskiq_msg, result))
 
+        commit_ok = result.ack_result
         try:
-            if not isinstance(result.error, NoResultError):
+            if result.save_result and not isinstance(result.error, NoResultError):
                 await self.broker.result_backend.set_result(taskiq_msg.task_id, result)
 
                 for middleware in reversed(self.broker.middlewares):
@@ -227,11 +263,27 @@ class Receiver:
 
         except Exception as exc:
             logger.exception("Can't set result in result backend.")
+            commit_ok = False
             if raise_err:
                 raise exc
 
-        if ack_time == AcknowledgeType.WHEN_SAVED and ack_controller.is_ackable:
+        if (
+            ack_time == AcknowledgeType.WHEN_SAVED
+            and ack_controller.is_ackable
+            and commit_ok
+        ):
             await ack_controller.ack()
+
+    async def _run_pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
+        """Run pre-execute middleware hooks."""
+        for middleware in self.broker.middlewares:
+            if middleware.__class__.pre_execute != TaskiqMiddleware.pre_execute:
+                message = await maybe_awaitable(
+                    middleware.pre_execute(
+                        message,
+                    ),
+                )
+        return message
 
     def _get_ack_time(self, message: TaskiqMessage) -> AcknowledgeType:
         """
@@ -254,6 +306,8 @@ class Receiver:
         target: Callable[..., Any],
         message: TaskiqMessage,
         ack_controller: AckController | None = None,
+        received_at: float | None = None,
+        execution_started_at: float | None = None,
     ) -> TaskiqResult[Any]:
         """
         This function actually executes functions.
@@ -271,11 +325,24 @@ class Receiver:
 
         :param target: function to execute.
         :param message: received message.
+        :param received_at: timestamp when the message was taken from the broker.
+        :param execution_started_at: timestamp when worker-side processing began.
         :return: result of execution.
         """
         loop = asyncio.get_running_loop()
         returned = None
         found_exception: BaseException | None = None
+        timeout_exception: TaskiqTimeoutError | None = None
+        expired = False
+        abandoned = False
+        started_at = execution_started_at
+        if started_at is None:
+            started_at = time()
+        if received_at is None:
+            received_at = started_at
+        timeout_label = message.labels.get("timeout")
+        timeout = float(timeout_label) if timeout_label is not None else None
+        deadline = received_at + timeout if timeout is not None else None
         signature = None
         if message.task_name not in self.known_tasks:
             self._prepare_task(message.task_name, target)
@@ -304,9 +371,6 @@ class Receiver:
             )
             # Resolve all function's dependencies.
 
-        # Start a timer.
-        start_time = time()
-
         check_coroutine_func = (
             asyncio.iscoroutinefunction
             if PY_VERSION <= (3, 13)
@@ -317,15 +381,22 @@ class Receiver:
             # to be able to catch any exception (for example ),
             # that happen while resolving dependencies.
             if dep_ctx:
-                kwargs = await dep_ctx.resolve_kwargs()
+                kwargs = await self._await_before_deadline(
+                    dep_ctx.resolve_kwargs(),
+                    deadline,
+                    timeout,
+                    after_start=False,
+                )
             # We update kwargs with kwargs from network.
             kwargs.update(message.kwargs)
             is_coroutine = True
             # If the function is a coroutine, we await it.
             if check_coroutine_func(target):
+                self._raise_if_expired(deadline, timeout)
                 target_future = target(*message.args, **kwargs)
             else:
                 is_coroutine = False
+                self._raise_if_expired(deadline, timeout)
                 if self.is_process_pool:
                     # For ProcessPoolExecutor, we can't use ctx.run because it contains
                     # a reference to contextvars.Context which cannot be pickled.
@@ -348,22 +419,42 @@ class Receiver:
                         ctx.run,
                         func,
                     )
-            timeout = message.labels.get("timeout")
-            if timeout is not None:
-                if not is_coroutine:
-                    logger.warning("Timeouts for sync tasks don't work in python well.")
+            if timeout is not None and not is_coroutine:
+                logger.warning(
+                    "A timed-out sync task cannot be cancelled and may keep running.",
+                )
 
-                with anyio.fail_after(float(timeout)):
-                    target_future = await target_future
-                    if inspect.isawaitable(target_future):
-                        target_future = await target_future
-
-            else:
-                target_future = await target_future
-                if inspect.isawaitable(target_future):
-                    target_future = await target_future
+            target_future = await self._await_before_deadline(
+                target_future,
+                deadline,
+                timeout,
+                after_start=True,
+            )
+            if inspect.isawaitable(target_future):
+                target_future = await self._await_before_deadline(
+                    target_future,
+                    deadline,
+                    timeout,
+                    after_start=True,
+                )
 
             returned = target_future
+        except TaskiqExpiredError as expired_exc:
+            timeout_exception = expired_exc
+            expired = True
+            logger.warning(
+                "Task %s with id %s expired before execution.",
+                message.task_name,
+                message.task_id,
+            )
+        except TaskiqAbandonedError as abandoned_exc:
+            timeout_exception = abandoned_exc
+            abandoned = True
+            logger.warning(
+                "Task %s with id %s was abandoned while still running.",
+                message.task_name,
+                message.task_id,
+            )
         except NoResultError as no_res_exc:
             found_exception = no_res_exc
             logger.warning(
@@ -374,40 +465,86 @@ class Receiver:
         except BaseException as exc:
             found_exception = exc
             logger.exception("Exception found while executing function.")
-        # Stop the timer.
-        execution_time = time() - start_time
+        finished_at = time()
+        queue_time = max(0.0, started_at - received_at)
+        execution_time = max(0.0, finished_at - started_at)
+        close_exception = found_exception or timeout_exception
         if dep_ctx:
             args = (None, None, None)
-            if found_exception and self.propagate_exceptions:
+            if close_exception and self.propagate_exceptions:
                 args = (  # type: ignore
-                    type(found_exception),
-                    found_exception,
-                    found_exception.__traceback__,
+                    type(close_exception),
+                    close_exception,
+                    close_exception.__traceback__,
                 )
             await dep_ctx.close(*args)
 
+        result_exception = found_exception
+        if result_exception is None:
+            result_exception = timeout_exception
         # Assemble result.
         result: TaskiqResult[Any] = TaskiqResult(
             is_err=found_exception is not None,
             log=None,
             return_value=returned,
+            queue_time=round(queue_time, 2),
             execution_time=round(execution_time, 2),
-            error=found_exception,
+            error=result_exception,
             labels=message.labels,
+            is_expired=expired,
+            is_abandoned=abandoned,
+            is_timeout=expired or abandoned,
+            save_result=not abandoned,
+            ack_result=not abandoned,
         )
-        # If exception is found we execute middlewares.
-        if found_exception is not None:
+        # If exception or timeout is found we execute error middlewares.
+        if result_exception is not None:
             for middleware in reversed(self.broker.middlewares):
                 if middleware.__class__.on_error != TaskiqMiddleware.on_error:
                     await maybe_awaitable(
                         middleware.on_error(
                             message,
                             result,
-                            found_exception,
+                            result_exception,
                         ),
                     )
 
         return result
+
+    def _raise_if_expired(self, deadline: float | None, timeout: float | None) -> None:
+        """Stop before starting a target whose whole budget has been consumed."""
+        if deadline is not None and time() >= deadline:
+            raise TaskiqExpiredError(timeout=timeout)
+
+    async def _await_before_deadline(
+        self,
+        awaitable: Any,
+        deadline: float | None,
+        timeout: float | None,
+        *,
+        after_start: bool,
+    ) -> Any:
+        """Await within the message's remaining deadline."""
+        if deadline is None:
+            return await awaitable
+
+        remaining = deadline - time()
+        if remaining <= 0:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            error_type = TaskiqAbandonedError if after_start else TaskiqExpiredError
+            raise error_type(timeout=timeout)
+
+        try:
+            with anyio.fail_after(remaining):
+                return await awaitable
+        except TaskiqTimeoutError:
+            raise
+        except TimeoutError as exc:
+            if time() < deadline:
+                raise
+            error_type = TaskiqAbandonedError if after_start else TaskiqExpiredError
+            raise error_type(timeout=timeout) from exc
 
     async def listen(self, finish_event: asyncio.Event) -> None:  # pragma: no cover
         """
@@ -483,6 +620,7 @@ class Receiver:
                     _PrefetchedMessage(
                         data=message,
                         owns_delivery_slot=True,
+                        received_at=time(),
                     ),
                 )
                 state.owns_delivery_slot = False
@@ -716,7 +854,11 @@ class Receiver:
                 owns_delivery_slot = False
             return _StartedCallback(
                 task=asyncio.create_task(
-                    self.callback(message=message.data, raise_err=False),
+                    self.callback(
+                        message=message.data,
+                        raise_err=False,
+                        received_at=message.received_at,
+                    ),
                 ),
                 owns_delivery_slot=owns_delivery_slot,
             )

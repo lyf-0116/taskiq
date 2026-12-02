@@ -17,7 +17,12 @@ from taskiq.abc.result_backend import AsyncResultBackend
 from taskiq.acks import AcknowledgeType
 from taskiq.brokers.inmemory_broker import InMemoryBroker
 from taskiq.context import Context
-from taskiq.exceptions import NoResultError, TaskiqResultTimeoutError
+from taskiq.exceptions import (
+    NoResultError,
+    TaskiqAbandonedError,
+    TaskiqExpiredError,
+    TaskiqResultTimeoutError,
+)
 from taskiq.message import TaskiqMessage
 from taskiq.receiver import Receiver
 from taskiq.result import TaskiqResult
@@ -175,7 +180,11 @@ async def test_run_timeouts() -> None:
     )
     assert result.return_value is None
     assert result.execution_time < 2
-    assert result.is_err
+    assert not result.is_err
+    assert result.is_abandoned
+    assert not result.is_expired
+    assert result.is_timeout
+    assert isinstance(result.error, TaskiqAbandonedError)
 
 
 async def test_run_timeouts_sync() -> None:
@@ -196,7 +205,104 @@ async def test_run_timeouts_sync() -> None:
     )
     assert result.return_value is None
     assert result.execution_time < 2
-    assert result.is_err
+    assert not result.is_err
+    assert result.is_abandoned
+    assert not result.is_expired
+    assert result.is_timeout
+    assert isinstance(result.error, TaskiqAbandonedError)
+
+
+async def test_timeout_expires_before_target_starts() -> None:
+    """A message whose deadline already passed must not start its target."""
+    called = False
+
+    def test_func() -> None:
+        nonlocal called
+        called = True
+
+    receiver = get_receiver()
+    result = await receiver.run_task(
+        test_func,
+        TaskiqMessage(
+            task_id="",
+            task_name="",
+            labels={"timeout": "0.3"},
+            args=[],
+            kwargs={},
+        ),
+        received_at=time.time() - 1,
+    )
+
+    assert not called
+    assert not result.is_err
+    assert result.is_expired
+    assert not result.is_abandoned
+    assert result.is_timeout
+    assert isinstance(result.error, TaskiqExpiredError)
+    assert result.queue_time >= 1
+
+
+async def test_abandoned_task_is_not_saved_or_acked() -> None:
+    """An abandoned task must not announce completion to backend or broker."""
+    events: list[str] = []
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(_EventResultBackend(events))
+        .with_middlewares(_EventMiddleware(events))
+    )
+
+    @broker.task(timeout=0.3)
+    async def my_task() -> None:
+        events.append("task")
+        await asyncio.sleep(2)
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=AcknowledgeType.WHEN_SAVED)
+    broker_message = broker.formatter.dumps(my_task.kicker()._prepare_message())
+
+    await receiver.callback(
+        AckableMessage(
+            data=broker_message.message,
+            ack=ack_callback,
+        ),
+    )
+
+    assert "task" in events
+    assert "post_execute" in events
+    assert "save" not in events
+    assert "post_save" not in events
+    assert "ack" not in events
+
+
+async def test_timeout_budget_includes_pre_execute() -> None:
+    """A slow pre_execute hook consumes the task timeout budget."""
+    called = False
+    events: list[str] = []
+
+    class _SlowPreExecute(TaskiqMiddleware):
+        async def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
+            events.append("pre_execute")
+            await asyncio.sleep(2)
+            return message
+
+    broker = InMemoryBroker().with_middlewares(_SlowPreExecute())
+
+    @broker.task(timeout=0.3)
+    def my_task() -> None:
+        nonlocal called
+        called = True
+
+    receiver = get_receiver(broker)
+    broker_message = broker.formatter.dumps(my_task.kicker()._prepare_message())
+    started_at = time.time()
+
+    await receiver.callback(broker_message.message)
+
+    assert time.time() - started_at < 2
+    assert events == ["pre_execute"]
+    assert not called
 
 
 async def test_run_task_exception_middlewares() -> None:
